@@ -1,5 +1,13 @@
 // Extensions
 
+#if MC_VERSION == 12101 && defined IRIS_FEATURE_ENTITY_TRANSLUCENT \
+    && defined IRIS_FEATURE_CUSTOM_IMAGES && !defined COLORWHEEL && defined fsh \
+    && (defined PROGRAM_GBUFFERS_ENTITIES_TRANSLUCENT \
+        || defined PROGRAM_COMPOSITE1)
+#extension GL_ARB_shader_image_load_store : enable
+#define PAIRED_NAME_TAGS
+#endif
+
 /*
 #ifdef MC_GL_KHR_shader_subgroup
     #extension GL_KHR_shader_subgroup_vote : enable

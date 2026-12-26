@@ -18,5 +18,6 @@
 
 // Special material for dragon death beams
 #define MATERIAL_DRAGON_BEAM 103
+#define MATERIAL_NAME_TAG 104
 
 #endif // INCLUDE_MISC_MATERIAL_MASKS

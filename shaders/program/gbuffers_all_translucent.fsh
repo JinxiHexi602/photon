@@ -69,6 +69,10 @@ uniform sampler2D colortex8; // Cloud shadow map
 
 uniform sampler2D depthtex1;
 
+#ifdef PAIRED_NAME_TAGS
+layout(r32ui) uniform coherent uimage2D name_tag_img;
+#endif
+
 #ifdef COLORED_LIGHTS
 uniform sampler3D light_sampler_a;
 uniform sampler3D light_sampler_b;
@@ -358,6 +362,46 @@ vec4 draw_nether_portal(vec3 direction_world, float layer_dist) {
 }
 #endif
 
+#if defined PROGRAM_GBUFFERS_ENTITIES_TRANSLUCENT && !defined COLORWHEEL
+vec4 draw_name_tag() {
+    vec4 glyph = texture(gtexture, uv, lod_bias);
+    if (glyph.a < 0.1 || tint.a <= 0.0) {
+        discard;
+    }
+
+    glyph.rgb *= tint.rgb;
+
+#ifdef PAIRED_NAME_TAGS
+    // The see-through batch can inherit depth testing from deferred shading.
+    // A crouching player also has a 32/255 pass, but no matching opaque pass.
+    // Only combine occluded glyphs submitted in both passes, in either order.
+    const float fade = 32.0 / 255.0;
+    bool faded = abs(tint.a - fade) < 0.5 / 255.0;
+    ivec2 texel = ivec2(gl_FragCoord.xy);
+    if ((faded || tint.a > 254.5 / 255.0)
+        && gl_FragCoord.z > texelFetch(depthtex1, texel, 0).r) {
+        // A pending key fits in 24 bits (zero alpha). Keep the billboard's
+        // reciprocal depth, ignoring rounding noise, and one pass bit.
+        uint depth_key = floatBitsToUint(gl_FragCoord.w) >> 8u;
+        uint key = (depth_key << 1u) | uint(faded);
+        uint other = imageAtomicCompSwap(name_tag_img, texel, 0u, key);
+        if (other == (key ^ 1u)) {
+            glyph.a *= fade;
+            imageAtomicExchange(name_tag_img, texel, packUnorm4x8(glyph));
+        }
+        memoryBarrier();
+        // Composite the pair once, even when the original fade passed depth.
+        discard;
+    }
+#endif
+
+    // Text is already colored. It has no surface maps or specular lighting.
+    float alpha = glyph.a * tint.a;
+    vec3 color = srgb_eotf_inv(glyph.rgb) * rec709_to_working_color;
+    return vec4(color * alpha, alpha);
+}
+#endif
+
 void main() {
     vec2 coord = gl_FragCoord.xy * view_pixel_size * rcp(taau_render_scale);
 
@@ -366,6 +410,13 @@ void main() {
 #if defined TAA && defined TAAU
     if (clamp01(coord) != coord) {
         discard;
+    }
+#endif
+
+#if defined PROGRAM_GBUFFERS_ENTITIES_TRANSLUCENT && !defined COLORWHEEL
+    if (material_mask == MATERIAL_NAME_TAG) {
+        fragment_color = draw_name_tag();
+        return;
     }
 #endif
 

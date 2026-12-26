@@ -663,7 +663,7 @@ const float wetnessHalflife         = 70.0;
 #ifdef PHOTONICS_RESTIR_SOFT_SHADOWS
 #endif
 
-#if MC_VERSION > 12111
+#if MC_VERSION > 12111 || (MC_VERSION == 12101 && defined IRIS_FEATURE_ENTITY_TRANSLUCENT)
   #define USE_SEPARATE_ENTITY_DRAWS
 #endif
 

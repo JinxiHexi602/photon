@@ -13,7 +13,7 @@
 
 layout(location = 0) out vec4 frag_color;
 
-#if MC_VERSION > 12111
+#ifdef USE_SEPARATE_ENTITY_DRAWS
 /* RENDERTARGETS: 13 */
 #else
 /* RENDERTARGETS: 3 */

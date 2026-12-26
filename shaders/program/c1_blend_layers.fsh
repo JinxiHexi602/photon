@@ -53,6 +53,10 @@ uniform sampler2D colortex11; // clouds history
 uniform sampler2D colortex12; // clouds data
 uniform sampler2D colortex13; // rendered translucent layer
 
+#ifdef PAIRED_NAME_TAGS
+layout(r32ui) uniform coherent readonly uimage2D name_tag_img;
+#endif
+
 #ifdef SHADOW
 #ifdef AIR_FOG_COLORED_LIGHT_SHAFTS
 uniform sampler2D shadowcolor0;
@@ -412,11 +416,15 @@ void main() {
     // Border fog
 
 #ifdef BORDER_FOG
-    fragment_color = mix(
-        original_color,
-        fragment_color,
-        border_fog(front_position_scene, direction_world)
-    );
+    // Name tag backgrounds don't write depth. Over the sky, using the far
+    // plane for border fog would hide them even when they're nearby.
+    if (front_position_screen.z < 1.0) {
+        fragment_color = mix(
+            original_color,
+            fragment_color,
+            border_fog(front_position_scene, direction_world)
+        );
+    }
 #endif
 
     // Blend clouds in front of translucents
@@ -511,5 +519,14 @@ void main() {
 #elif defined WORLD_END
     bloomy_fog = bloomy_fog * 0.5 + 0.5;
 #endif
+#endif
+
+#ifdef PAIRED_NAME_TAGS
+    // Unmatched glyphs have zero alpha, including hidden crouching names.
+    vec4 tag = unpackUnorm4x8(imageLoad(name_tag_img, texel).r);
+    if (tag.a > 0.0) {
+        vec3 color = srgb_eotf_inv(tag.rgb) * rec709_to_working_color;
+        fragment_color = mix(fragment_color, color, tag.a);
+    }
 #endif
 }

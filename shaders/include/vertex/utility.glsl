@@ -33,8 +33,9 @@ uint get_material_mask() {
 
 mat3 get_tbn_matrix() {
     mat3 tbn;
+    // Text quads can have a zero tangent, even with normal mapping enabled.
     tbn[0] = mat3(gbufferModelViewInverse)
-        * normalize(gl_NormalMatrix * at_tangent.xyz);
+        * normalize_safe(gl_NormalMatrix * at_tangent.xyz);
     tbn[2] = mat3(gbufferModelViewInverse)
         * normalize(gl_NormalMatrix * gl_Normal);
     tbn[1] = cross(tbn[0], tbn[2]) * sign(at_tangent.w);
