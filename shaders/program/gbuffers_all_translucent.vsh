@@ -134,7 +134,12 @@ void main() {
     light_levels = clamp01(gl_MultiTexCoord1.xy * rcp(240.0));
     tint = gl_Color;
     material_mask = get_material_mask();
+#ifdef IRIS_NAME_TAGS
+    // Text quads can lack both normals and tangents.
+    tbn = material_mask == MATERIAL_NAME_TAG ? mat3(1.0) : get_tbn_matrix();
+#else
     tbn = get_tbn_matrix();
+#endif
 
     bool is_top_vertex = uv.y < mc_midTexCoord.y;
 

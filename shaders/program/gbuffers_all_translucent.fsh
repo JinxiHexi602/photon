@@ -71,6 +71,7 @@ uniform sampler2D depthtex1;
 
 #ifdef PAIRED_NAME_TAGS
 layout(r32ui) uniform coherent uimage2D name_tag_img;
+layout(r32ui) uniform coherent uimage2D name_tag_overlap_img;
 #endif
 
 #ifdef COLORED_LIGHTS
@@ -362,33 +363,208 @@ vec4 draw_nether_portal(vec3 direction_world, float layer_dist) {
 }
 #endif
 
-#if defined PROGRAM_GBUFFERS_ENTITIES_TRANSLUCENT && !defined COLORWHEEL
+#ifdef PAIRED_NAME_TAGS
+// A pending word holds the original 15 mantissa bits of reciprocal depth,
+// five exponent bits and the pass opacity. 255 denotes the normal pass.
+const uint pending_tag = 0xf0000000u;
+
+bool matching_tag_pass(uint other, uint key) {
+    bool normal_pass = (key & 255u) == 255u;
+    bool other_normal_pass = (other & 255u) == 255u;
+    return (other >> 8u) == (key >> 8u) && normal_pass != other_normal_pass;
+}
+
+// An unmatched pass (e.g. a crouching player) can occupy the primary slot.
+// The left half of the small overlap image identifies the exact pixel. Only
+// that pixel can use the corresponding key in the right half this frame.
+uint match_overlapping_tag(ivec2 texel, uint key, uint primary) {
+    const int size = 128;
+    const int probes = 4;
+    uint pixel = uint(texel.y) * uint(view_res.x) + uint(texel.x) + 1u;
+
+    // Spread wide labels across rows. If all slots are busy, leave the
+    // primary key intact and never match an unrelated pixel or depth.
+    for (int i = 0; i < probes; ++i) {
+        ivec2 slot = (texel + i * (size / probes)) & (size - 1);
+        uint owner = imageAtomicCompSwap(name_tag_overlap_img, slot, 0u, pixel);
+        if (owner != 0u && owner != pixel) {
+            continue;
+        }
+
+        slot.x += size;
+        uint other = imageAtomicCompSwap(name_tag_overlap_img, slot, 0u, key);
+        if (other == 0u || other == key) {
+            return 0u;
+        }
+        if (matching_tag_pass(other, key)) {
+            // Reuse the matched slot before publishing a color. A pending
+            // primary pass can still find its partner here. An existing
+            // color cannot match another key.
+            uint previous = imageAtomicCompSwap(
+                name_tag_overlap_img, slot, other, primary
+            );
+            if (previous != other) {
+                return 0u;
+            }
+            memoryBarrier();
+            return other;
+        }
+    }
+    return 0u;
+}
+
+void pair_name_tag(ivec2 texel, uint opacity, vec4 glyph) {
+    // Reject out-of-range depths instead of aliasing another billboard.
+    // The interval [2^-15, 2^17) covers the entire name tag draw range.
+    uint depth = floatBitsToUint(gl_FragCoord.w)
+        - floatBitsToUint(1.0 / 32768.0);
+    if (depth >= 0x10000000u) {
+        return;
+    }
+    uint key = pending_tag | (depth & 0x0fffff00u) | opacity;
+    uint primary = imageAtomicCompSwap(name_tag_img, texel, 0u, key);
+    if (primary == 0u || primary == key) {
+        return;
+    }
+
+    uint other = primary;
+    if (!matching_tag_pass(primary, key)) {
+        other = match_overlapping_tag(texel, key, primary);
+        if (other == 0u) {
+            return;
+        }
+    }
+
+    // Either pass can arrive first. Apply the translucent pass opacity once.
+    uint fade = min(opacity, other & 255u);
+    uint alpha = uint(round(glyph.a * float(fade)));
+    if (alpha == 0u) {
+        return;
+    }
+    // Reserve high bytes 240..255 for pending keys. Only near-opaque fades
+    // (225..254) need a two-step scale. See the inverse in composite1.
+    if (alpha > 224u) {
+        alpha = 224u + ((alpha - 224u) >> 1u);
+    }
+    uint color = packUnorm4x8(vec4(glyph.rgb, 0.0)) | (alpha << 24u);
+    if (primary >= pending_tag) {
+        uint previous = imageAtomicCompSwap(
+            name_tag_img, texel, primary, color
+        );
+        if (previous == primary) {
+            return;
+        }
+        // A concurrent pair published its color first.
+        primary = previous;
+    }
+
+    // The first completed pair fixes RGB. Alpha occupies the high byte,
+    // so only stronger strokes of that same color can improve coverage.
+    if (color > primary && (color & 0xffffffu) == (primary & 0xffffffu)) {
+        imageAtomicMax(name_tag_img, texel, color);
+    }
+}
+#endif
+
+#ifdef IRIS_NAME_TAGS
+// Name tags only need the alpha component of common_fog. Keep this local so
+// ordinary translucent programs retain the upstream fog implementation.
+float name_tag_fog_alpha(float view_dist, const bool sky) {
+    float fog = 1.0;
+
+    float lava_fog = spherical_fog(
+        view_dist,
+        lava_fog_start,
+        lava_fog_density * float(isEyeInWater == 2)
+    );
+    fog *= lava_fog;
+
+    float snow_fog = spherical_fog(
+        view_dist,
+        snow_fog_start,
+        snow_fog_density * float(isEyeInWater == 3)
+    );
+    fog *= snow_fog;
+
+    fog *= mix(
+        1.0,
+        spherical_fog(
+            view_dist,
+            blindness_fog_start,
+            blindness * blindness_fog_density
+        ),
+        blindness
+    );
+
+    fog *= mix(
+        1.0,
+        spherical_fog(
+            view_dist,
+            darkness_fog_start,
+            darknessFactor * darkness_fog_density
+        ),
+        darknessFactor
+    );
+
+#if defined WORLD_OVERWORLD && defined CAVE_FOG
+    fog *= spherical_fog(
+        view_dist,
+        cave_fog_start,
+        cave_fog_density * biome_cave * float(!sky)
+    );
+#endif
+
+#if defined WORLD_NETHER
+    float nether_fog
+        = spherical_fog(view_dist, nether_fog_start, nether_fog_density);
+    fog *= nether_fog;
+#endif
+
+    return fog;
+}
+
 vec4 draw_name_tag() {
     vec4 glyph = texture(gtexture, uv, lod_bias);
+#ifdef PAIRED_NAME_TAGS
+    // Iris supplies constant UVs for the untextured background.
+    bool is_glyph = any(greaterThan(fwidth(uv), vec2(eps)));
+#endif
     if (glyph.a < 0.1 || tint.a <= 0.0) {
         discard;
     }
 
     glyph.rgb *= tint.rgb;
 
+    // Attenuate the whole premultiplied layer, including the background.
+    glyph.a *= name_tag_fog_alpha(length(position_scene), false);
+
 #ifdef PAIRED_NAME_TAGS
     // The see-through batch can inherit depth testing from deferred shading.
-    // A crouching player also has a 32/255 pass, but no matching opaque pass.
-    // Only combine occluded glyphs submitted in both passes, in either order.
-    const float fade = 32.0 / 255.0;
-    bool faded = abs(tint.a - fade) < 0.5 / 255.0;
     ivec2 texel = ivec2(gl_FragCoord.xy);
-    if ((faded || tint.a > 254.5 / 255.0)
-        && gl_FragCoord.z > texelFetch(depthtex1, texel, 0).r) {
-        // A pending key fits in 24 bits (zero alpha). Keep the billboard's
-        // reciprocal depth, ignoring rounding noise, and one pass bit.
-        uint depth_key = floatBitsToUint(gl_FragCoord.w) >> 8u;
-        uint key = (depth_key << 1u) | uint(faded);
-        uint other = imageAtomicCompSwap(name_tag_img, texel, 0u, key);
-        if (other == (key ^ 1u)) {
-            glyph.a *= fade;
-            imageAtomicExchange(name_tag_img, texel, packUnorm4x8(glyph));
+    float solid_depth = texelFetch(depthtex1, texel, 0).r;
+#if defined TAA && defined TAAU
+    // Iris rounds relative image sizes down, even at fractional viewport edges.
+    if (any(greaterThanEqual(texel, ivec2(view_res * taau_render_scale)))) {
+        discard;
+    }
+#endif
+
+#ifdef BORDER_FOG
+    // Over sky, save just the tag. A depthless background would otherwise
+    // disappear in the far-plane fade along with weather and particles.
+    if (solid_depth == 1.0) {
+        uint tag = packUnorm4x8(vec4(glyph.rgb, glyph.a * tint.a));
+        imageAtomicExchange(name_tag_img, texel, tag);
+        memoryBarrier();
+    }
+#endif
+    if (gl_FragCoord.z > solid_depth) {
+        // A lone translucent pass (e.g. a crouching player) stays hidden.
+        uint opacity = uint(round(clamp01(tint.a) * 255.0));
+        if (!is_glyph || glyph.a * float(opacity) <= 0.5) {
+            discard;
         }
+        pair_name_tag(texel, opacity, glyph);
         memoryBarrier();
         // Composite the pair once, even when the original fade passed depth.
         discard;
@@ -413,11 +589,13 @@ void main() {
     }
 #endif
 
-#if defined PROGRAM_GBUFFERS_ENTITIES_TRANSLUCENT && !defined COLORWHEEL
+#ifdef IRIS_NAME_TAGS
+#ifdef PAIRED_NAME_TAGS
     if (material_mask == MATERIAL_NAME_TAG) {
         fragment_color = draw_name_tag();
         return;
     }
+#endif
 #endif
 
     // Get light colors
@@ -427,6 +605,15 @@ void main() {
     ambient_color = texelFetch(colortex4, ivec2(191, 11), 0).rgb;
 #else
     ambient_color = texelFetch(colortex4, ivec2(191, 1), 0).rgb;
+#endif
+
+#ifdef IRIS_NAME_TAGS
+#ifndef PAIRED_NAME_TAGS
+    if (material_mask == MATERIAL_NAME_TAG) {
+        fragment_color = draw_name_tag();
+        return;
+    }
+#endif
 #endif
 
     // Space conversions

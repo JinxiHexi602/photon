@@ -413,18 +413,47 @@ void main() {
         back_is_hand
     );
 
+#ifdef PAIRED_NAME_TAGS
+    // Skip empty sky and sky behind depth-writing translucents.
+    bool read_tag = back_depth < 1.0;
+#ifdef BORDER_FOG
+    bool sky_layer = is_sky && front_position_screen.z == 1.0
+        && translucent_color.a > 0.0;
+    read_tag = read_tag || sky_layer;
+#endif
+#if defined TAA && defined TAAU
+    read_tag = read_tag && all(lessThan(texel, ivec2(view_res * taau_render_scale)));
+#endif
+    if (read_tag) {
+        uint packed_tag = imageLoad(name_tag_img, texel).r;
+        // Sky stores ordinary RGBA. Over solids, skip pending pairs and
+        // undo the near-opaque alpha encoding from pair_name_tag.
+        uint alpha = packed_tag >> 24u;
+        if (alpha > 0u && (back_depth == 1.0 || alpha < 240u)) {
+            vec4 tag = unpackUnorm4x8(packed_tag);
+            if (back_depth < 1.0 && alpha > 224u) {
+                tag.a = float(224u + 2u * (alpha - 224u)) / 255.0;
+            }
+            vec3 color = srgb_eotf_inv(tag.rgb) * rec709_to_working_color;
+            if (back_depth < 1.0) {
+                fragment_color = mix(fragment_color, color, tag.a);
+            } else {
+                // Preserve only the tag in the far-plane fallback color.
+                // Weather and particles still receive the usual border fog.
+                original_color = mix(original_color, color, tag.a);
+            }
+        }
+    }
+#endif
+
     // Border fog
 
 #ifdef BORDER_FOG
-    // Name tag backgrounds don't write depth. Over the sky, using the far
-    // plane for border fog would hide them even when they're nearby.
-    if (front_position_screen.z < 1.0) {
-        fragment_color = mix(
-            original_color,
-            fragment_color,
-            border_fog(front_position_scene, direction_world)
-        );
-    }
+    fragment_color = mix(
+        original_color,
+        fragment_color,
+        border_fog(front_position_scene, direction_world)
+    );
 #endif
 
     // Blend clouds in front of translucents
@@ -519,14 +548,5 @@ void main() {
 #elif defined WORLD_END
     bloomy_fog = bloomy_fog * 0.5 + 0.5;
 #endif
-#endif
-
-#ifdef PAIRED_NAME_TAGS
-    // Unmatched glyphs have zero alpha, including hidden crouching names.
-    vec4 tag = unpackUnorm4x8(imageLoad(name_tag_img, texel).r);
-    if (tag.a > 0.0) {
-        vec3 color = srgb_eotf_inv(tag.rgb) * rec709_to_working_color;
-        fragment_color = mix(fragment_color, color, tag.a);
-    }
 #endif
 }
